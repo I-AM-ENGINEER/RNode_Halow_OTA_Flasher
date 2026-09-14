@@ -15,11 +15,17 @@ The virtual device:
     ("stall", delay)             ACK much later than the flasher timeout
     ("drop",)                    frame lost in transit, never ACKed
 
+With mtu=N the simulator also enforces AF_PACKET semantics: any frame whose
+OTA payload exceeds N bytes (payload + 14 B Ethernet > MTU + 14) is rejected
+with OSError(EMSGSIZE) — exactly what the Linux kernel does on a low-MTU
+interface (the "[Errno 90] Message too long" field failure).
+
 Run:  python tests/test_flash_simulator.py
 """
 
 from __future__ import annotations
 
+import errno
 import random
 import struct
 import sys
@@ -38,7 +44,9 @@ from modules.hgic_ota import ETH_P_OTA
 
 HOST_MAC = "aa:bb:cc:dd:ee:ff"
 DEV_MAC = "d6:dd:35:8b:a5:10"
-CHUNK = 1400  # must match HgicFlasher.flash_firmware
+# Must match HgicFlasher.flash_firmware: the simulator iface "sim0" has no
+# sysfs entry, so iface_mtu() returns 0 (unknown) and the default applies.
+CHUNK = hf.fw_chunk_size(0)
 
 # Script behavior: returns a tuple describing what the device does with the
 # given transmission (off, attempt_no). Default: ACK after 4 ms.
@@ -62,9 +70,11 @@ def build_ack(off: int, status: int = 0) -> bytes:
 class Simulator:
     """Scripted virtual device + fake sniffer transport."""
 
-    def __init__(self, script: Optional[Script] = None, *, fail_bpf: bool = False):
+    def __init__(self, script: Optional[Script] = None, *, fail_bpf: bool = False,
+                 mtu: Optional[int] = None):
         self.script = script
         self.fail_bpf = fail_bpf
+        self.mtu = mtu                 # None: no kernel MTU check (default)
 
         self.iface = "sim0"
         self.host_mac = HOST_MAC
@@ -81,10 +91,20 @@ class Simulator:
         self.written: Dict[int, bytes] = {}     # off -> data written to "flash"
         self.next_off = 0
         self.violations: List[Tuple[int, int]] = []  # (got_off, expected_off)
+        self.oversized = 0                      # frames rejected by the "kernel"
+        self.max_payload = 0                    # largest OTA payload accepted
 
     # ---------- device side (called from HgicDevice.send) ----------
 
     def send(self, *, dst_mac: str, payload: bytes) -> None:
+        if self.mtu is not None:
+            # AF_PACKET: the kernel refuses the whole frame when
+            # len(frame) > mtu + dev->hard_header_len. Frame = payload + 14 B
+            # Ethernet header, so the check reduces to payload > mtu.
+            if len(payload) > self.mtu:
+                self.oversized += 1
+                raise OSError(errno.EMSGSIZE, "Message too long")
+            self.max_payload = max(self.max_payload, len(payload))
         if payload[0] != 0x04:  # only FW_DATA is answered
             return
         off = int.from_bytes(payload[6:10], "big")
@@ -153,9 +173,9 @@ class Simulator:
 
     # ---------- checks ----------
 
-    def assert_wrote_image(self, fw: bytes) -> None:
+    def assert_wrote_image(self, fw: bytes, *, chunk: int = CHUNK) -> None:
         offs = sorted(self.written)
-        assert offs == list(range(0, len(fw), CHUNK)), (
+        assert offs == list(range(0, len(fw), chunk)), (
             f"device wrote unexpected offsets: {len(offs)} chunks")
         image = b"".join(self.written[off] for off in offs)
         assert image == fw, "device flash content differs from source image"
@@ -285,6 +305,102 @@ def ack_script(per_attempt: Dict[Tuple[int, int], tuple], default_delay: float =
     return script
 
 
+def run_low_mtu_scenario(
+    name: str,
+    *,
+    iface_mtu: int,
+    simulate_old_chunk: bool = False,
+) -> bool:
+    """Flash over a low-MTU interface with kernel-like frame rejection.
+
+    The fake interface reports `iface_mtu` to iface_mtu() and the transport
+    rejects every oversized frame with OSError(EMSGSIZE) — the exact conditions
+    of the field failure "[Errno 90] Message too long" (bridges, VPN taps,
+    manually lowered MTU). With simulate_old_chunk=True the pre-fix hardcoded
+    1400-byte chunk is forced, reproducing the original bug.
+    """
+    sim = Simulator(mtu=iface_mtu)
+    fw = random.Random(777).randbytes(200 * CHUNK + 123)  # ragged tail chunk
+    expected_chunk = 1400 if simulate_old_chunk else hf.fw_chunk_size(iface_mtu)
+    t0 = time.monotonic()
+    _install(sim)
+    orig_chunk_fn, orig_mtu_fn = hf.fw_chunk_size, hf.iface_mtu
+    hf.iface_mtu = lambda iface: iface_mtu
+    if simulate_old_chunk:
+        hf.fw_chunk_size = lambda mtu: 1400
+    try:
+        flasher = hf.HgicFlasher("sim0")
+        progress: List[int] = []
+        try:
+            flasher.flash_firmware(
+                DEV_MAC, fw, timeout=0.4, retries=3,
+                progress_cb=lambda d, t, s: progress.append(d),
+            )
+        except OSError as e:
+            if not simulate_old_chunk:
+                print(f"[FAIL] {name}: unexpected OSError: {e} "
+                      f"[{time.monotonic() - t0:.1f}s]")
+                return False
+            assert e.errno == errno.EMSGSIZE, f"expected Errno 90, got: {e}"
+            print(f"[PASS] {name}: aborted as expected "
+                  f"([Errno {e.errno}] {e.strerror}) [{time.monotonic() - t0:.1f}s]")
+            return True
+        if simulate_old_chunk:
+            print(f"[FAIL] {name}: hardcoded 1400-byte chunk unexpectedly "
+                  f"survived a {iface_mtu}-MTU interface")
+            return False
+        assert progress and progress[-1] == len(fw), (
+            f"progress ended at {progress[-1] if progress else None}/{len(fw)}")
+        assert sim.oversized == 0, (
+            f"kernel rejected {sim.oversized} oversized frames")
+        assert sim.max_payload <= iface_mtu, (
+            f"payload {sim.max_payload} exceeds MTU {iface_mtu}")
+        sim.assert_wrote_image(fw, chunk=expected_chunk)
+        assert not sim.violations, (
+            f"device saw out-of-order writes: {sim.violations[:5]}")
+        print(f"[PASS] {name}: chunk={expected_chunk}, "
+              f"max_payload={sim.max_payload} <= mtu={iface_mtu}, "
+              f"image verified, violations=0 [{time.monotonic() - t0:.1f}s]")
+        return True
+    except AssertionError as e:
+        print(f"[FAIL] {name}: {e} [{time.monotonic() - t0:.1f}s]")
+        return False
+    except Exception as e:
+        print(f"[FAIL] {name}: unexpected {type(e).__name__}: {e} "
+              f"[{time.monotonic() - t0:.1f}s]")
+        return False
+    finally:
+        hf.fw_chunk_size, hf.iface_mtu = orig_chunk_fn, orig_mtu_fn
+        _restore()
+
+
+def run_sendp_emsgsize_test() -> bool:
+    """sendp_safe must turn Errno 90 into a readable MTU diagnosis."""
+    import modules.hgic_device as hd
+
+    def boom(*_a, **_kw):
+        raise OSError(errno.EMSGSIZE, "Message too long")
+
+    orig_sendp, orig_mtu_fn = hd.sendp, hd.iface_mtu
+    hd.sendp = boom
+    hd.iface_mtu = lambda iface: 1280
+    try:
+        frame = Ether(dst=DEV_MAC) / Raw(load=b"x" * 1422)  # 1436 B on the wire
+        hd.sendp_safe(frame, iface="wired", verbose=False)
+        print("[FAIL] sendp_safe EMSGSIZE: no exception raised")
+        return False
+    except RuntimeError as e:
+        msg = str(e)
+        ok = all(s in msg for s in ("MTU", "1280", "wired", "1436"))
+        print(f"[{'PASS' if ok else 'FAIL'}] sendp_safe EMSGSIZE: {msg[:100]}")
+        return ok
+    except Exception as e:
+        print(f"[FAIL] sendp_safe EMSGSIZE: unexpected {type(e).__name__}: {e}")
+        return False
+    finally:
+        hd.sendp, hd.iface_mtu = orig_sendp, orig_mtu_fn
+
+
 def flaky_script() -> Script:
     """Reproduces the field failure: lost chunks and erase stalls."""
     def script(off: int, n: int) -> tuple:
@@ -343,6 +459,31 @@ def main() -> int:
     results.append(("T6 BPF fallback",
                     run_scenario("T6 BPF filter failure falls back to unfiltered",
                                  fail_bpf=True, expect_bpf_fallback=True, retries=2)))
+
+    # T7 pins the MTU-aware chunk sizing (Errno 90 fix): the on-wire frame
+    # (chunk + 22 B protocol header + 14 B Ethernet) must fit MTU + 14.
+    t7_cases = [
+        (0, 1400), (576, 552), (1200, 1176), (1280, 1256), (1420, 1396),
+        (1421, 1396), (1422, 1400), (1500, 1400), (9000, 1400),
+    ]
+    t7_ok = all(hf.fw_chunk_size(m) == c for m, c in t7_cases) and all(
+        hf.fw_chunk_size(m) + 22 + 14 <= m + 14 for m, _ in t7_cases if m > 0
+    )
+    results.append(("T7 MTU chunk sizing", t7_ok))
+    results.append(("T8 low-MTU flash 1280",
+                    run_low_mtu_scenario(
+                        "T8 flash over a 1280-MTU interface completes (Errno 90 fix)",
+                        iface_mtu=1280)))
+    results.append(("T9 low-MTU flash 1420",
+                    run_low_mtu_scenario(
+                        "T9 flash over a 1420-MTU interface completes (edge case)",
+                        iface_mtu=1420)))
+    results.append(("T10 old-bug regression",
+                    run_low_mtu_scenario(
+                        "T10 hardcoded 1400 chunk on 1280 MTU must abort with Errno 90 (old bug)",
+                        iface_mtu=1280, simulate_old_chunk=True)))
+    results.append(("T11 sendp_safe EMSGSIZE message",
+                    run_sendp_emsgsize_test()))
 
     print("-" * 60)
     failed = [name for name, ok in results if not ok]

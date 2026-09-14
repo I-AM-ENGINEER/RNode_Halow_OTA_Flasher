@@ -79,6 +79,14 @@ def sendp_safe(frame, *, iface: str, verbose: bool = False) -> None:
         sendp(frame, iface=iface, verbose=verbose)
     except Exception as exc:
         raise_raw_ethernet_access_error(exc)
+        if isinstance(exc, OSError) and getattr(exc, "errno", None) == errno.EMSGSIZE:
+            mtu = iface_mtu(iface)
+            raise RuntimeError(
+                f"Frame of {len(bytes(frame))} bytes exceeds the MTU of interface "
+                f"'{iface}' (mtu={mtu if mtu > 0 else 'unknown'}). The kernel refuses "
+                f"raw frames larger than MTU+14. Raise the interface MTU "
+                f"(ip link set dev {iface} mtu 1500) or flash over a direct link."
+            ) from exc
         raise
 
 
@@ -165,6 +173,15 @@ def _iface_is_up(iface: str) -> bool:
             return bool(int(f.read().strip(), 16) & 0x1)
     except Exception:
         return True
+
+
+def iface_mtu(iface: str) -> int:
+    """Interface MTU in bytes; 0 if unknown (non-Linux, hidden iface)."""
+    try:
+        with open(f"/sys/class/net/{iface}/mtu") as f:
+            return int(f.read().strip())
+    except Exception:
+        return 0
 
 
 _IFACE_BLACKLIST = ["lo", "nflog", "nfqueue", "dbus-system", "dbus-session", "any"]

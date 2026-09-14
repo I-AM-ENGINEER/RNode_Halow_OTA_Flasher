@@ -12,7 +12,7 @@ from typing import Callable, Optional
 
 from scapy.all import AsyncSniffer, Ether, Raw  # type: ignore
 
-from .hgic_device import HgicDevice, async_sniffer_start_safe, async_sniffer_stop_safe
+from .hgic_device import HgicDevice, async_sniffer_start_safe, async_sniffer_stop_safe, iface_mtu
 from .hgic_ota import (
     ETH_P_OTA,
     FwAck,
@@ -21,6 +21,20 @@ from .hgic_ota import (
     parse_fw_ack_payload,
     parse_mac,
 )
+
+# A FW_DATA frame on the wire = chunk + 22 B protocol header + 14 B Ethernet
+# header. AF_PACKET refuses frames larger than iface MTU + 14 (EMSGSIZE), so
+# the chunk must shrink on low-MTU interfaces (bridges, VPN taps, manual MTU).
+FW_CHUNK_DEFAULT = 1400
+FW_CHUNK_MIN = 512
+
+
+def fw_chunk_size(mtu: int) -> int:
+    if mtu <= 0:
+        return FW_CHUNK_DEFAULT
+    chunk = min(FW_CHUNK_DEFAULT, mtu - 22)
+    chunk = max(FW_CHUNK_MIN, chunk)
+    return chunk & ~3
 
 
 def _wait_for_ack(ack_queue: "queue.Queue", off: int, *, deadline: float) -> Optional[FwAck]:
@@ -67,10 +81,8 @@ class HgicFlasher:
         """
         chipid: int = 0x4002
         version: int = 0x01020503
-        chunk: int = 1400
+        chunk: int = fw_chunk_size(iface_mtu(self.dev.iface))
 
-        if chunk < 1:
-            raise ValueError("chunk must be >= 1")
         if retries < 1:
             raise ValueError("retries must be >= 1")
         if timeout <= 0:
