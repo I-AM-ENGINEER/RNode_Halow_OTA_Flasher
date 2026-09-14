@@ -91,6 +91,13 @@ jobs:
             set -e
             export DEBIAN_FRONTEND=noninteractive
 
+            # Debian 11 LTS ended 2026-08-31: the live mirrors no longer
+            # serve all bullseye packages (404s from bullseye-security).
+            # Point apt at the frozen archive so the glibc 2.31 baseline
+            # keeps building.
+            echo "deb [check-valid-until=no] http://archive.debian.org/debian bullseye main" > /etc/apt/sources.list
+            echo "deb [check-valid-until=no] http://archive.debian.org/debian-security bullseye-security main" >> /etc/apt/sources.list
+
             echo "[*] Installing build deps (python3 + tk/tcl + X11)..."
             apt-get update
             apt-get install -y --no-install-recommends \
