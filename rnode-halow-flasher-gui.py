@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, List, Set
 
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, font as tkfont
 
 try:
     import pwd  # type: ignore
@@ -719,19 +719,76 @@ class App(tk.Tk):
         self._btn_flash.pack(side=tk.RIGHT)
 
         cols = ("mac", "iface", "type", "ip", "version")
-        self._tree = ttk.Treeview(dev, columns=cols, show="headings", selectmode="browse")
-        for c, txt, w in [
+        style = ttk.Style(self)
+        try:
+            font_spec = style.lookup("Treeview", "font")
+            tree_font = tkfont.Font(font=font_spec) if font_spec else tkfont.nametofont("TkDefaultFont")
+        except Exception:
+            tree_font = tkfont.nametofont("TkDefaultFont")
+        try:
+            font_spec = style.lookup("Treeview.Heading", "font")
+            head_font = tkfont.Font(font=font_spec) if font_spec else tree_font
+        except Exception:
+            head_font = tree_font
+
+        # Treeview's default row height is 20 px and does not follow the
+        # font's actual line spacing (important at 125%/200% scaling).
+        style.configure(
+            "Treeview",
+            rowheight=max(tree_font.metrics("linespace"), head_font.metrics("linespace")) + 8,
+        )
+
+        tree_wrap = ttk.Frame(dev)
+        tree_wrap.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=6, pady=(0, 6))
+        self._tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", selectmode="browse")
+        tree_y = ttk.Scrollbar(tree_wrap, orient=tk.VERTICAL, command=self._tree.yview)
+        tree_x = ttk.Scrollbar(tree_wrap, orient=tk.HORIZONTAL, command=self._tree.xview)
+        self._tree.configure(yscrollcommand=tree_y.set, xscrollcommand=tree_x.set)
+        self._tree.grid(row=0, column=0, sticky="nsew")
+        tree_y.grid(row=0, column=1, sticky="ns")
+        tree_x.grid(row=1, column=0, sticky="ew")
+        tree_wrap.rowconfigure(0, weight=1)
+        tree_wrap.columnconfigure(0, weight=1)
+
+        # Representative worst-case values: column widths are fixed before the
+        # table has data, and Treeview does not auto-fit to content.
+        samples = {
+            "mac": "00:00:00:00:00:00",
+            "iface": "iface-name-15ch",
+            "type": "rnode-halow",
+            "ip": "255.255.255.255",
+            "version": "0.0.0 (May 00 0000 00:00:00)",
+        }
+        for c, txt, _w in [
             ("mac", "MAC", 170),
             ("iface", "Interface", 170),
             ("type", "Type", 120),
             ("ip", "IP", 140),
             ("version", "Version", 140),
         ]:
+            width = max(
+                head_font.measure(txt),
+                tree_font.measure(samples[c]),
+            ) + 20
             self._tree.heading(c, text=txt)
-            self._tree.column(c, width=w, anchor=tk.W)
-        self._tree.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=6, pady=(0, 6))
+            self._tree.column(
+                c,
+                width=width,
+                minwidth=width,
+                anchor=tk.W,
+                stretch=(c == "version"),
+            )
         self._tree.bind("<<TreeviewSelect>>", self._on_select)
         self._tree.bind("<Double-1>", lambda _e: self._open_configurator_selected())
+
+        # Size the window for the actual font and column widths instead of
+        # assuming 96 dpi and 950 px.
+        scale = max(1.0, float(self.winfo_fpixels("1i")) / 96.0)
+        table_width = sum(int(self._tree.column(c, "width")) for c in cols) + 60
+        win_width = max(int(950 * scale), table_width)
+        win_height = max(int(620 * scale), 700)
+        self.geometry(f"{win_width}x{win_height}")
+        self.minsize(max(int(880 * scale), table_width), max(int(560 * scale), 640))
 
         bot = ttk.Frame(self)
         bot.pack(side=tk.BOTTOM, fill=tk.BOTH, expand=False, padx=10, pady=(0, 10))
