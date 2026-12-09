@@ -374,6 +374,28 @@ def fmt_scan_ver(d: Any) -> str:
     return str(getattr(d, "version_str", "")).strip()
 
 
+def ip_from_arp(mac: str, iface: str = "") -> str:
+    """Best-effort IPv4 lookup by MAC in the kernel neighbor table."""
+    mac_s = str(mac or "").lower()
+    if not mac_s:
+        return ""
+    try:
+        with open("/proc/net/arp", "r", encoding="ascii", errors="ignore") as f:
+            next(f, None)
+            for line in f:
+                parts = line.split()
+                if len(parts) < 4 or parts[3].lower() != mac_s:
+                    continue
+                if iface and len(parts) >= 6 and parts[5] != iface:
+                    continue
+                ip = parts[0]
+                if ip and ip != "0.0.0.0":
+                    return ip
+    except Exception:
+        pass
+    return ""
+
+
 # ----------------------------
 # GitHub API (single asset)
 # ----------------------------
@@ -559,6 +581,7 @@ class App(tk.Tk):
         # IP polling rate-limit
         self._ip_poll_last: Dict[Tuple[str, str], float] = {}
         self._ip_jobs_inflight: set[Tuple[str, str]] = set()
+        self._ip_miss_count: Dict[Tuple[str, str], int] = {}
 
         # firmware state
         self._fw_source = tk.StringVar(value="github")  # "github"|"local"|"builtin"
@@ -1289,20 +1312,39 @@ class App(tk.Tk):
     def _ip_poll_worker(self, r: DevRow) -> None:
         key = r.key()
         try:
-            ip_s = ""
+            # None means "no answer, keep the last known address". An empty
+            # string is a definite "device has no IP" (0.0.0.0).
+            ip_s: Optional[str] = None
             ver_s = ""
             with self._pcap_lock:
                 with self._iface_lock(r.iface_id):
                     sess = HgicSession(r.iface_id)
                     ans = sess.get_ip(r.mac, tries=1, timeout=main_timeout(0.35))
             if ans is not None:
-                ip_s = str(getattr(ans, "ip", "") or "")
-                if ip_s == "0.0.0.0":
-                    ip_s = ""
+                raw_ip = str(getattr(ans, "ip", "") or "")
+                ip_s = "" if raw_ip == "0.0.0.0" else raw_ip
                 ver_s = str(getattr(ans, "version", "") or "")
+                self._ip_miss_count[key] = 0
+            else:
+                # A single GET_IP request can be lost. Use the kernel ARP
+                # table as an independent source before blanking the cell.
+                ip_s = ip_from_arp(r.mac, r.iface_id) or None
+                if ip_s:
+                    self._ip_miss_count[key] = 0
+                else:
+                    missed = int(self._ip_miss_count.get(key, 0)) + 1
+                    self._ip_miss_count[key] = missed
+                    if missed >= 5:
+                        ip_s = ""
 
             if ip_s and not ver_s:
-                for path in ("/api/heartbeat", "/api/version", "/api/info", "/api/get_all"):
+                for path in (
+                    "/api/get_stat",
+                    "/api/heartbeat",
+                    "/api/version",
+                    "/api/info",
+                    "/api/get_all",
+                ):
                     obj = http_get_json(f"http://{ip_s}{path}", timeout_s=main_timeout(1.0))
                     if isinstance(obj, dict):
                         v = pick_version_from_json(obj)
@@ -1852,6 +1894,7 @@ class App(tk.Tk):
         self._rows.pop(key, None)
         self._ip_poll_last.pop(key, None)
         self._ip_jobs_inflight.discard(key)
+        self._ip_miss_count.pop(key, None)
         if self._selected_key == key:
             self._selected_key = None
 
@@ -1864,12 +1907,18 @@ class App(tk.Tk):
 
                 if kind == "scan":
                     rows, seen = payload
+                    now = time.time()
                     for r in rows:
                         self._upsert_row(r)
                         self._maybe_poll_ip(r)
-                    # remove offline
+                    # Remove offline rows only after a grace period: one
+                    # missed scan must not make the device (and its IP) blink.
+                    grace = max(6.0, 3.0 * float(self._scan_interval_s.get() or 2.0))
                     for k in list(self._rows.keys()):
-                        if k not in seen:
+                        if k in seen:
+                            continue
+                        r = self._rows.get(k)
+                        if r is None or (now - r.last_seen_ts) > grace:
                             self._remove_row(k)
 
                     self._refresh_buttons()
@@ -1878,6 +1927,8 @@ class App(tk.Tk):
                     key, ip_s, ver_s = payload
                     r = self._rows.get(key)
                     if r:
+                        # None means the GET_IP request was lost: keep the
+                        # last known address instead of blanking the cell.
                         if isinstance(ip_s, str):
                             r.ip = ip_s
                         if isinstance(ver_s, str) and ver_s:
