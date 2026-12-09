@@ -1241,11 +1241,19 @@ class App(tk.Tk):
             self._iface_locks[iface_id] = threading.Lock()
         return self._iface_locks[iface_id]
 
+    def _scan_interval_safe(self) -> float:
+        # The Spinbox is free text: an empty or malformed value must not
+        # raise (it would kill the scan thread or the UI queue pump).
+        try:
+            return float(self._scan_interval_s.get() or 2.0)
+        except (tk.TclError, ValueError):
+            return 2.0
+
     def _scan_loop(self) -> None:
         while not self._stop.is_set():
             if self._auto_refresh.get():
                 self._scan_worker()
-            delay = float(self._scan_interval_s.get() or 2.0)
+            delay = self._scan_interval_safe()
             for _ in range(int(max(1, delay * 10))):
                 if self._stop.is_set():
                     break
@@ -1913,7 +1921,7 @@ class App(tk.Tk):
                         self._maybe_poll_ip(r)
                     # Remove offline rows only after a grace period: one
                     # missed scan must not make the device (and its IP) blink.
-                    grace = max(6.0, 3.0 * float(self._scan_interval_s.get() or 2.0))
+                    grace = max(6.0, 3.0 * self._scan_interval_safe())
                     for k in list(self._rows.keys()):
                         if k in seen:
                             continue
@@ -1984,8 +1992,9 @@ class App(tk.Tk):
 
         except queue.Empty:
             pass
-
-        self.after(80, self._poll_queue)
+        finally:
+            # Never let one bad message stop the queue pump for good.
+            self.after(80, self._poll_queue)
 
     # ---------- Close ----------
 
