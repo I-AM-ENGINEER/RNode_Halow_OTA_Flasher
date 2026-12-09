@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, List, Set
 
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, font as tkfont
 
 try:
     import pwd  # type: ignore
@@ -374,6 +374,28 @@ def fmt_scan_ver(d: Any) -> str:
     return str(getattr(d, "version_str", "")).strip()
 
 
+def ip_from_arp(mac: str, iface: str = "") -> str:
+    """Best-effort IPv4 lookup by MAC in the kernel neighbor table."""
+    mac_s = str(mac or "").lower()
+    if not mac_s:
+        return ""
+    try:
+        with open("/proc/net/arp", "r", encoding="ascii", errors="ignore") as f:
+            next(f, None)
+            for line in f:
+                parts = line.split()
+                if len(parts) < 4 or parts[3].lower() != mac_s:
+                    continue
+                if iface and len(parts) >= 6 and parts[5] != iface:
+                    continue
+                ip = parts[0]
+                if ip and ip != "0.0.0.0":
+                    return ip
+    except Exception:
+        pass
+    return ""
+
+
 # ----------------------------
 # GitHub API (single asset)
 # ----------------------------
@@ -559,6 +581,7 @@ class App(tk.Tk):
         # IP polling rate-limit
         self._ip_poll_last: Dict[Tuple[str, str], float] = {}
         self._ip_jobs_inflight: set[Tuple[str, str]] = set()
+        self._ip_miss_count: Dict[Tuple[str, str], int] = {}
 
         # firmware state
         self._fw_source = tk.StringVar(value="github")  # "github"|"local"|"builtin"
@@ -719,19 +742,76 @@ class App(tk.Tk):
         self._btn_flash.pack(side=tk.RIGHT)
 
         cols = ("mac", "iface", "type", "ip", "version")
-        self._tree = ttk.Treeview(dev, columns=cols, show="headings", selectmode="browse")
-        for c, txt, w in [
+        style = ttk.Style(self)
+        try:
+            font_spec = style.lookup("Treeview", "font")
+            tree_font = tkfont.Font(font=font_spec) if font_spec else tkfont.nametofont("TkDefaultFont")
+        except Exception:
+            tree_font = tkfont.nametofont("TkDefaultFont")
+        try:
+            font_spec = style.lookup("Treeview.Heading", "font")
+            head_font = tkfont.Font(font=font_spec) if font_spec else tree_font
+        except Exception:
+            head_font = tree_font
+
+        # Treeview's default row height is 20 px and does not follow the
+        # font's actual line spacing (important at 125%/200% scaling).
+        style.configure(
+            "Treeview",
+            rowheight=max(tree_font.metrics("linespace"), head_font.metrics("linespace")) + 8,
+        )
+
+        tree_wrap = ttk.Frame(dev)
+        tree_wrap.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=6, pady=(0, 6))
+        self._tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", selectmode="browse")
+        tree_y = ttk.Scrollbar(tree_wrap, orient=tk.VERTICAL, command=self._tree.yview)
+        tree_x = ttk.Scrollbar(tree_wrap, orient=tk.HORIZONTAL, command=self._tree.xview)
+        self._tree.configure(yscrollcommand=tree_y.set, xscrollcommand=tree_x.set)
+        self._tree.grid(row=0, column=0, sticky="nsew")
+        tree_y.grid(row=0, column=1, sticky="ns")
+        tree_x.grid(row=1, column=0, sticky="ew")
+        tree_wrap.rowconfigure(0, weight=1)
+        tree_wrap.columnconfigure(0, weight=1)
+
+        # Representative worst-case values: column widths are fixed before the
+        # table has data, and Treeview does not auto-fit to content.
+        samples = {
+            "mac": "00:00:00:00:00:00",
+            "iface": "iface-name-15ch",
+            "type": "rnode-halow",
+            "ip": "255.255.255.255",
+            "version": "0.0.0 (May 00 0000 00:00:00)",
+        }
+        for c, txt, _w in [
             ("mac", "MAC", 170),
             ("iface", "Interface", 170),
             ("type", "Type", 120),
             ("ip", "IP", 140),
             ("version", "Version", 140),
         ]:
+            width = max(
+                head_font.measure(txt),
+                tree_font.measure(samples[c]),
+            ) + 20
             self._tree.heading(c, text=txt)
-            self._tree.column(c, width=w, anchor=tk.W)
-        self._tree.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=6, pady=(0, 6))
+            self._tree.column(
+                c,
+                width=width,
+                minwidth=width,
+                anchor=tk.W,
+                stretch=(c == "version"),
+            )
         self._tree.bind("<<TreeviewSelect>>", self._on_select)
         self._tree.bind("<Double-1>", lambda _e: self._open_configurator_selected())
+
+        # Size the window for the actual font and column widths instead of
+        # assuming 96 dpi and 950 px.
+        scale = max(1.0, float(self.winfo_fpixels("1i")) / 96.0)
+        table_width = sum(int(self._tree.column(c, "width")) for c in cols) + 60
+        win_width = max(int(950 * scale), table_width)
+        win_height = max(int(620 * scale), 700)
+        self.geometry(f"{win_width}x{win_height}")
+        self.minsize(max(int(880 * scale), table_width), max(int(560 * scale), 640))
 
         bot = ttk.Frame(self)
         bot.pack(side=tk.BOTTOM, fill=tk.BOTH, expand=False, padx=10, pady=(0, 10))
@@ -1161,11 +1241,19 @@ class App(tk.Tk):
             self._iface_locks[iface_id] = threading.Lock()
         return self._iface_locks[iface_id]
 
+    def _scan_interval_safe(self) -> float:
+        # The Spinbox is free text: an empty or malformed value must not
+        # raise (it would kill the scan thread or the UI queue pump).
+        try:
+            return float(self._scan_interval_s.get() or 2.0)
+        except (tk.TclError, ValueError):
+            return 2.0
+
     def _scan_loop(self) -> None:
         while not self._stop.is_set():
             if self._auto_refresh.get():
                 self._scan_worker()
-            delay = float(self._scan_interval_s.get() or 2.0)
+            delay = self._scan_interval_safe()
             for _ in range(int(max(1, delay * 10))):
                 if self._stop.is_set():
                     break
@@ -1232,20 +1320,39 @@ class App(tk.Tk):
     def _ip_poll_worker(self, r: DevRow) -> None:
         key = r.key()
         try:
-            ip_s = ""
+            # None means "no answer, keep the last known address". An empty
+            # string is a definite "device has no IP" (0.0.0.0).
+            ip_s: Optional[str] = None
             ver_s = ""
             with self._pcap_lock:
                 with self._iface_lock(r.iface_id):
                     sess = HgicSession(r.iface_id)
                     ans = sess.get_ip(r.mac, tries=1, timeout=main_timeout(0.35))
             if ans is not None:
-                ip_s = str(getattr(ans, "ip", "") or "")
-                if ip_s == "0.0.0.0":
-                    ip_s = ""
+                raw_ip = str(getattr(ans, "ip", "") or "")
+                ip_s = "" if raw_ip == "0.0.0.0" else raw_ip
                 ver_s = str(getattr(ans, "version", "") or "")
+                self._ip_miss_count[key] = 0
+            else:
+                # A single GET_IP request can be lost. Use the kernel ARP
+                # table as an independent source before blanking the cell.
+                ip_s = ip_from_arp(r.mac, r.iface_id) or None
+                if ip_s:
+                    self._ip_miss_count[key] = 0
+                else:
+                    missed = int(self._ip_miss_count.get(key, 0)) + 1
+                    self._ip_miss_count[key] = missed
+                    if missed >= 5:
+                        ip_s = ""
 
             if ip_s and not ver_s:
-                for path in ("/api/heartbeat", "/api/version", "/api/info", "/api/get_all"):
+                for path in (
+                    "/api/get_stat",
+                    "/api/heartbeat",
+                    "/api/version",
+                    "/api/info",
+                    "/api/get_all",
+                ):
                     obj = http_get_json(f"http://{ip_s}{path}", timeout_s=main_timeout(1.0))
                     if isinstance(obj, dict):
                         v = pick_version_from_json(obj)
@@ -1795,6 +1902,7 @@ class App(tk.Tk):
         self._rows.pop(key, None)
         self._ip_poll_last.pop(key, None)
         self._ip_jobs_inflight.discard(key)
+        self._ip_miss_count.pop(key, None)
         if self._selected_key == key:
             self._selected_key = None
 
@@ -1807,12 +1915,18 @@ class App(tk.Tk):
 
                 if kind == "scan":
                     rows, seen = payload
+                    now = time.time()
                     for r in rows:
                         self._upsert_row(r)
                         self._maybe_poll_ip(r)
-                    # remove offline
+                    # Remove offline rows only after a grace period: one
+                    # missed scan must not make the device (and its IP) blink.
+                    grace = max(6.0, 3.0 * self._scan_interval_safe())
                     for k in list(self._rows.keys()):
-                        if k not in seen:
+                        if k in seen:
+                            continue
+                        r = self._rows.get(k)
+                        if r is None or (now - r.last_seen_ts) > grace:
                             self._remove_row(k)
 
                     self._refresh_buttons()
@@ -1821,6 +1935,8 @@ class App(tk.Tk):
                     key, ip_s, ver_s = payload
                     r = self._rows.get(key)
                     if r:
+                        # None means the GET_IP request was lost: keep the
+                        # last known address instead of blanking the cell.
                         if isinstance(ip_s, str):
                             r.ip = ip_s
                         if isinstance(ver_s, str) and ver_s:
@@ -1876,8 +1992,9 @@ class App(tk.Tk):
 
         except queue.Empty:
             pass
-
-        self.after(80, self._poll_queue)
+        finally:
+            # Never let one bad message stop the queue pump for good.
+            self.after(80, self._poll_queue)
 
     # ---------- Close ----------
 
