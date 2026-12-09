@@ -184,14 +184,22 @@ def iface_mtu(iface: str) -> int:
         return 0
 
 
-_IFACE_BLACKLIST = ["lo", "nflog", "nfqueue", "dbus-system", "dbus-session", "any"]
+_PSEUDO_IFACES = ["lo", "nflog", "nfqueue", "dbus-system", "dbus-session", "any"]
+
+# VM/VPN ports share the physical L2 segment and duplicate devices.
+_VIRTUAL_IFACE_PREFIXES = (
+    "macvtap", "veth", "virbr", "vnet", "lxcbr", "docker",
+    "br-", "tap", "tun", "wg", "awg",
+)
 
 
 def iter_ifaces() -> list[str]:
     out: list[str] = []
     for iface in get_if_list():
         lname = iface.lower()
-        if "loopback" in lname or lname in _IFACE_BLACKLIST:
+        if "loopback" in lname or lname in _PSEUDO_IFACES:
+            continue
+        if lname.startswith(_VIRTUAL_IFACE_PREFIXES):
             continue
         if not _iface_is_up(iface):
             continue
